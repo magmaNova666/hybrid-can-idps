@@ -1,0 +1,29 @@
+# Datasets (real data shouldn't go in git -- keep it local/out of the repo)
+data/raw/car_hacking/*.csv
+data/raw/car_hacking/normal_run_data/
+data/raw/car_hacking/*.7z
+data/raw/ciciov2024/*.csv
+data/processed/*
+!data/processed/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Environments
+.venv/
+venv/
+env/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Kaggle credentials -- never commit this
+kaggle.json

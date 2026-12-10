@@ -1,0 +1,333 @@
+================================================================================
+CAN BUS HYBRID IDS - RULE-BASED ENGINE: LINUX VM SETUP & EXECUTION GUIDE
+================================================================================
+
+This guide walks you through setting up your Linux VM, installing required
+system and Python packages, validating the Rule-Based Detection System offline
+(on sample + real Car-Hacking datasets), and running it live over a Linux
+virtual CAN bus (vcan0) using SocketCAN.
+
+Target directory inside your Linux VM:
+    ~/can-ids-hybrid   (or wherever you copy the "can-ids-hybrid" folder)
+
+
+--------------------------------------------------------------------------------
+STEP 1: TRANSFER THE PROJECT TO YOUR LINUX VM
+--------------------------------------------------------------------------------
+Copy the entire "can-ids-hybrid" folder from Windows to your Linux VM (via
+Shared Folders, scp, git, or USB).
+
+Example using scp from Windows PowerShell (replace user & VM IP):
+    scp -r "C:\Users\thoma\OneDrive\Desktop\Main proj\can-ids-hybrid" user@<VM_IP>:~/
+
+Then inside your Linux VM terminal:
+    cd ~/can-ids-hybrid
+
+If you copied files from Windows, strip Windows CRLF line endings from the
+shell script before running it:
+    sed -i 's/\r$//' scripts/setup_vcan.sh
+    chmod +x scripts/setup_vcan.sh
+
+
+--------------------------------------------------------------------------------
+STEP 2: INSTALL REQUIRED LINUX SYSTEM SOFTWARE (Ubuntu / Debian)
+--------------------------------------------------------------------------------
+Update package lists and install Python, venv, Git, SocketCAN utilities,
+and Linux kernel modules (needed for the virtual CAN driver `vcan`):
+
+    sudo apt update
+    sudo apt install -y \
+        python3 \
+        python3-pip \
+        python3-venv \
+        git \
+        iproute2 \
+        can-utils \
+        linux-modules-extra-$(uname -r)
+
+Notes:
+  - `can-utils` gives you `candump`, `cansend`, `cangen`, and `canplayer`
+    for inspecting and testing raw CAN bus traffic directly from the terminal.
+  - `iproute2` provides the `ip` command to create and enable `vcan0`.
+  - If `linux-modules-extra-$(uname -r)` says package not found (common on
+    some custom/cloud VMs or Kali/Fedora), try `sudo modprobe vcan` directly;
+    many desktop kernels already include `vcan.ko`.
+
+(Optional on Fedora / RHEL-based VMs):
+    sudo dnf install -y python3 python3-pip git iproute can-utils kernel-modules-extra
+
+
+--------------------------------------------------------------------------------
+STEP 3: CREATE PYTHON VIRTUAL ENVIRONMENT & INSTALL PACKAGES
+--------------------------------------------------------------------------------
+Inside ~/can-ids-hybrid:
+
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install --upgrade pip
+    pip install -r requirements.txt
+
+Wait for installation to finish. Key libraries installed:
+  - pandas, numpy, scikit-learn, pyarrow  (data loading & metrics)
+  - python-can                            (Linux SocketCAN interface)
+  - pytest                                (automated unit tests)
+  - torch, matplotlib, seaborn, jupyter   (for later ML/evaluation phases)
+
+Verify everything imports cleanly and all unit tests pass:
+    pytest tests/ -v
+
+Expected: All tests in `tests/test_data_loader.py` and `tests/test_rules.py`
+pass. (Note: `python-can` tests aren't needed offline, and `rules.py` runs
+both offline and online.)
+
+
+--------------------------------------------------------------------------------
+STEP 4: TEST RULE ENGINE OFFLINE ON THE BUNDLED SYNTHETIC SAMPLE
+--------------------------------------------------------------------------------
+Before downloading the full dataset or setting up vcan0, verify the offline
+rule engine pipeline on the small bundled sample (`data/sample/car_hacking_sample.csv`):
+
+  4a. Build and save a baseline normal RuleProfile JSON:
+      python scripts/profile_rules.py
+
+      This learns:
+        - known_ids (whitelist of valid ECU CAN IDs)
+        - expected_dlcs (valid DLCs per CAN ID)
+        - expected_rates (Hz per CAN ID)
+        - timing_min / timing_max (inter-arrival bounds per CAN ID)
+      and saves them to: data/processed/rule_profile.json
+
+  4b. Evaluate the rule engine on chronological frames (NO de-duplication):
+      python scripts/run_rule_engine.py
+
+      Why no de-duplication here?
+      De-duplication is for ML train/test splitting to prevent memorization.
+      The rule engine relies on real inter-arrival timing and frame rates, so
+      it must evaluate the raw chronological frame stream.
+
+      Check the output:
+        - Flags by rule (unknown_id, timing_too_fast, frequency_anomaly, etc.)
+        - Confusion matrix (TP, FP, FN, TN)
+        - Precision, Recall, F1-Macro, False Positive Rate (FPR)
+        - Per-frame latency in microseconds (mean, p50, p95, p99)
+
+
+--------------------------------------------------------------------------------
+STEP 5: SET UP VIRTUAL CAN INTERFACE (vcan0) ON LINUX
+--------------------------------------------------------------------------------
+Bring up the Linux kernel virtual CAN interface `vcan0`:
+
+    ./scripts/setup_vcan.sh
+
+(Or run the three commands manually):
+    sudo modprobe vcan
+    sudo ip link add dev vcan0 type vcan
+    sudo ip link set up vcan0
+
+Verify `vcan0` is UP:
+    ip -details link show vcan0
+
+Quick sanity test using `can-utils` (open two terminals):
+  Terminal 1 (listen):
+      candump vcan0
+  Terminal 2 (send one test frame):
+      cansend vcan0 316#1122334455667788
+
+You should immediately see `vcan0  316   [8]  11 22 33 44 55 66 77 88` in
+Terminal 1. Press Ctrl+C in Terminal 1 to stop `candump`.
+
+Note: `vcan0` resets on VM reboot unless configured via systemd/netplan, so
+just re-run `./scripts/setup_vcan.sh` after rebooting your VM.
+
+
+--------------------------------------------------------------------------------
+STEP 6: RUN THE LIVE SOCKETCAN RULE-BASED IDS DEMO (TWO TERMINALS)
+--------------------------------------------------------------------------------
+This simulates a real in-vehicle CAN bus with live intrusion detection.
+
+  --- Option A: Using a saved profile (from Step 4a) ---
+  Terminal 1 (Start the Live IDS Monitor):
+      cd ~/can-ids-hybrid
+      source .venv/bin/activate
+      python scripts/live_can_ids.py \
+          --channel vcan0 \
+          --profile data/processed/rule_profile.json \
+          --no-slow-timing
+
+  Terminal 2 (Replay the sample CSV with DoS/Fuzzy/Spoof attacks):
+      cd ~/can-ids-hybrid
+      source .venv/bin/activate
+      python scripts/replay_vcan.py --mode sample --speed 1.0
+
+  --- Option B: Live Bus Calibration + Synthetic Attack Injection ---
+  Terminal 1 (Calibrate for 6 seconds on clean traffic, then monitor):
+      cd ~/can-ids-hybrid
+      source .venv/bin/activate
+      python scripts/live_can_ids.py \
+          --channel vcan0 \
+          --calibrate-seconds 6 \
+          --no-slow-timing
+
+  Terminal 2 (First send 7 seconds of normal traffic for calibration):
+      cd ~/can-ids-hybrid
+      source .venv/bin/activate
+      python scripts/replay_vcan.py --mode normal --duration 7
+
+  Then once Terminal 1 prints "[IDS] Monitoring vcan0...", inject all attack
+  types (DoS flood on 0000, Fuzzy random IDs, Spoofing burst on 0316, and
+  ID-DLC mismatch on 0316) from Terminal 2:
+      python scripts/replay_vcan.py --mode attack --attack all --duration 15
+
+  What you will observe:
+    - Terminal 1 prints real-time [ALERT] lines with timestamp, CAN ID, payload,
+      triggered rule name, and per-frame processing latency in microseconds.
+    - Alerts are also saved to: data/processed/live_alerts.csv
+    - Press Ctrl+C in Terminal 1 to view the final summary (total frames,
+      alert counts by rule, mean/p95/p99 latency).
+
+
+--------------------------------------------------------------------------------
+STEP 7: DOWNLOAD & RUN ON THE REAL HCRL CAR-HACKING DATASET
+--------------------------------------------------------------------------------
+Once the pipeline works on the sample and vcan0, run on the real dataset:
+
+  7a. Download the Car-Hacking CSVs (two options):
+      Option 1 (Manual):
+        Open: https://ocslab.hksecurity.net/Datasets/car-hacking-dataset
+        Download the dataset archive from the Dropbox link and unzip the CSVs
+        into: ~/can-ids-hybrid/data/raw/car_hacking/
+        (Files should include names like DoS_dataset.csv, Fuzzy_dataset.csv,
+        gear_dataset.csv, RPM_dataset.csv, normal_run_data.csv.)
+
+      Option 2 (Automated via Kaggle mirror):
+        pip install kagglehub
+        # Ensure ~/.kaggle/kaggle.json is configured
+        python scripts/download_car_hacking.py --kaggle
+
+  7b. Build and save a real baseline RuleProfile:
+      python scripts/profile_rules.py --real
+
+  7c. Evaluate the rule engine on the real chronological dataset:
+      python scripts/run_rule_engine.py --real --no-slow-timing
+
+  7d. (Optional) Replay slices of real traffic over vcan0:
+      Terminal 1:
+          python scripts/live_can_ids.py --channel vcan0 --profile data/processed/rule_profile.json --no-slow-timing
+      Terminal 2:
+          python scripts/replay_vcan.py --mode real --max-frames 10000 --speed 2.0
+
+
+--------------------------------------------------------------------------------
+STEP 8: RUN THE FULL AUTOMATED UNIT & INTEGRATION TEST SUITE
+--------------------------------------------------------------------------------
+After building the ML, PyTorch Deep Learning, Hybrid IDS, and Evaluation
+modules, verify all automated tests pass (runs completely offline):
+
+    python -m pytest tests/ -v
+
+Expected: All 30 tests pass across:
+  - tests/test_data_loader.py       (CSV variable-DLC parsing, flag/label mapping, normal_run_data)
+  - tests/test_rules.py             (all 6 rule checks, profile roundtrip, sliding window)
+  - tests/test_ml_and_splitting.py  (zero-skew causal features, chronological split, RF/PyTorch save/load)
+  - tests/test_hybrid_and_eval.py   (Stage-1 fast path + Stage-2 stealth spoof catch, metrics & plots)
+
+
+--------------------------------------------------------------------------------
+STEP 9: TRAIN BASELINE ML & PYTORCH DEEP LEARNING MODELS (SEP/OCT MILESTONE)
+--------------------------------------------------------------------------------
+`scripts/train_models.py` computes 21 zero-skew causal features, splits frames
+chronologically (earliest 80% train, latest 20% unseen test), builds a
+leakage-free RuleProfile from normal training frames only, and trains classical
+ML (Random Forest, HistGradientBoosting) + PyTorch Deep Learning (HybridCANNet).
+
+  9a. Quick test on the bundled synthetic sample:
+      python scripts/train_models.py --epochs 10
+
+  9b. Train on the real HCRL Car-Hacking dataset (adjust --max-rows-per-file
+      to 0 for the full 16.5M-row dataset, or 100000 for fast VM benchmarking):
+      python scripts/train_models.py --real --max-rows-per-file 100000 --epochs 15
+
+  Saved artifacts in `data/processed/models/`:
+    - rule_profile.json
+    - random_forest.joblib
+    - hist_gradient_boosting.joblib
+    - deep_cnn.pt
+
+  Optional flags:
+    - `--models decision_tree random_forest extra_trees hist_gradient_boosting deep_cnn`
+    - `--dedup-mode feature` (or `payload` for strict Le & Alsmadi static dedup)
+
+
+--------------------------------------------------------------------------------
+STEP 10: BENCHMARK RULE-ONLY VS ML-ONLY VS DL-ONLY VS HYBRID IDS (NOV/DEC)
+--------------------------------------------------------------------------------
+Compare all detection engines side-by-side on unseen chronological test frames,
+including per-attack recall (`dos`, `fuzzy`, `spoofing_gear`, `spoofing_rpm`),
+Stage-1 vs Stage-2 catch breakdown, and per-frame latency in microseconds:
+
+  10a. On the bundled synthetic sample:
+      python scripts/evaluate_hybrid.py --no-slow-timing
+
+  10b. On the real HCRL Car-Hacking dataset (use the same --max-rows-per-file
+       as Step 9b so train/test splits stay leakage-free):
+      python scripts/evaluate_hybrid.py --real --max-rows-per-file 100000 --no-slow-timing
+
+  Outputs saved to `data/processed/evaluation/`:
+    - comparison_summary.json         (full metrics, per-attack & stage breakdowns)
+    - comparison_table.csv            (tabular comparison across all systems)
+    - f1_and_recall_comparison.png    (F1-Macro, Recall, and FPR chart)
+    - per_attack_detection.png        (per-attack recall across DoS/Fuzzy/Gear/RPM)
+    - latency_comparison.png          (mean & p95 microsecond latency chart)
+
+
+--------------------------------------------------------------------------------
+STEP 11: RUN THE LIVE SOCKETCAN HYBRID IDS DEMO ON vcan0 (TWO TERMINALS)
+--------------------------------------------------------------------------------
+Watch Stage 1 (RuleEngine, ~1 us/frame) catch DoS/Fuzzy/ID-DLC attacks with
+`[RULE-ALERT]` AND Stage 2 (ML/PyTorch DL) catch stealthy payload spoofing with
+`[ML-ALERT]` in real time over `vcan0`:
+
+  Terminal 1 (Start the Live Hybrid IDS Monitor):
+      cd ~/can-ids-hybrid
+      source .venv/bin/activate
+      python scripts/live_hybrid_ids.py \
+          --channel vcan0 \
+          --profile data/processed/models/rule_profile.json \
+          --model data/processed/models/deep_cnn.pt \
+          --no-slow-timing
+
+  (You can also swap `--model data/processed/models/random_forest.joblib`.)
+
+  Terminal 2 (Inject stealthy payload spoofing -- passes Stage 1, caught by Stage 2):
+      cd ~/can-ids-hybrid
+      source .venv/bin/activate
+      python scripts/replay_vcan.py --mode attack --attack stealth_spoof --duration 12
+
+  Or inject all attack types (DoS, Fuzzy, Spoof burst, ID-DLC mismatch):
+      python scripts/replay_vcan.py --mode attack --attack all --duration 15
+
+  Alerts are logged to `data/processed/live_hybrid_alerts.csv`. Press Ctrl+C in
+  Terminal 1 to inspect the Stage-1 vs Stage-2 breakdown and latency percentiles.
+
+
+--------------------------------------------------------------------------------
+TROUBLESHOOTING ON LINUX VMs
+--------------------------------------------------------------------------------
+1. `modprobe: FATAL: Module vcan not found`
+   - Install `sudo apt install -y linux-modules-extra-$(uname -r)` and reboot,
+     or switch to the standard generic kernel (`linux-image-generic` on Ubuntu).
+   - If running inside WSL2 on Windows, the default Microsoft WSL2 kernel does
+     NOT enable `CONFIG_CAN_VCAN` unless you build a custom WSL2 kernel. Use a
+     full Linux VM (VirtualBox / VMware / KVM / native Ubuntu) for `vcan0`.
+
+2. `bash: ./scripts/setup_vcan.sh: /usr/bin/env: bad interpreter` or `\r` error
+   - Run: `sed -i 's/\r$//' scripts/setup_vcan.sh && chmod +x scripts/setup_vcan.sh`
+
+3. `can.interfaces.socketcan.socketcan.CanInitializationError: [Errno 19] No such device`
+   - `vcan0` is not up yet. Run `./scripts/setup_vcan.sh`.
+
+4. Lots of `timing_too_slow` false positives during VM `vcan0` replay
+   - Pass `--no-slow-timing` to `live_can_ids.py` or `run_rule_engine.py`.
+     Python `time.sleep()` on a VM can have 10-50ms OS scheduling jitter, which
+     exceeds strict ECU `max_interval` gaps during replay.
+================================================================================
